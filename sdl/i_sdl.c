@@ -3,7 +3,7 @@
 #include "h2def.h"
 #include "r_local.h"
 
-#define BASE_WINDOW_FLAGS	(SDL_DOUBLEBUF|SDL_HWPALETTE)
+#define BASE_WINDOW_FLAGS	(SDL_HWSURFACE|SDL_TRIPLEBUF|SDL_HWPALETTE)
 #ifdef FULLSCREEN_DEFAULT
 #define DEFAULT_FLAGS		(BASE_WINDOW_FLAGS|SDL_FULLSCREEN)
 #else
@@ -21,12 +21,18 @@ boolean mousepresent;
 // Extern Data
 
 extern int usemouse, usejoystick;
+extern byte *ylookup[MAXHEIGHT];
 
 // Private Data
 
 static boolean vid_initialized = false;
 
 static SDL_Surface* sdl_screen;
+// the game's own 8bpp buffer, blitted to sdl_screen; NULL when the game
+// renders directly into sdl_screen's pixels
+static SDL_Surface* screen_surface;
+// the buffer V_Init() allocated, used when not rendering directly
+static byte *screen_buffer;
 static int grabMouse;
 
 
@@ -73,8 +79,6 @@ void I_SetPalette(byte *palette)
 	if (!vid_initialized)
 		return;
 
-	I_WaitVBL(1);
-
 	c = cmap;
 	cend = c + 256;
 	for ( ; c != cend; c++)
@@ -84,6 +88,8 @@ void I_SetPalette(byte *palette)
 		c->b = gammatable[usegamma][*palette++];
 	}
 	SDL_SetColors (sdl_screen, cmap, 0, 256);
+	if (screen_surface)
+		SDL_SetPalette (screen_surface, SDL_LOGPAL, cmap, 0, 256);
 }
 
 /*
@@ -108,43 +114,83 @@ extern int screenblocks;
 static SDL_Rect rects[4];
 static int numrects = 0;
 
+static boolean direct = false;
+static int numbuffers = 1;
 static int frame = 0;
-static int prevupdatestate[2];
+// update types still missing in the buffer of each upcoming frame
+static int prevupdatestate[3];
+
+// takes the buffer count from the flags SDL returned and redraws all buffers
+static void ResetBuffers(void)
+{
+	if ((sdl_screen->flags & SDL_TRIPLEBUF) == SDL_TRIPLEBUF)
+		numbuffers = 3;
+	else if (sdl_screen->flags & SDL_DOUBLEBUF)
+		numbuffers = 2;
+	else
+		numbuffers = 1;
+
+	frame = 0;
+	memset(prevupdatestate, 0, sizeof(prevupdatestate));
+	UpdateState |= I_FULLSCRN;
+}
+
+// points the game's drawing at buf; ylookup[] is derived from screen
+static void SetDrawBuffer(byte *buf)
+{
+	int i;
+
+	if (screen == buf)
+		return;
+	screen = buf;
+	for (i = 0; i < viewheight; i++)
+		ylookup[i] = screen + (i + viewwindowy)*SCREENWIDTH;
+}
+
+// renders directly into sdl_screen unless it's a hardware surface or has
+// a row stride the renderer can't use; otherwise into the game's own buffer
+static void SetupScreen(void)
+{
+	direct = !(sdl_screen->flags & SDL_HWSURFACE) &&
+			sdl_screen->pitch == SCREENWIDTH;
+
+	if (direct)
+	{
+		SetDrawBuffer((byte *)sdl_screen->pixels);
+		return;
+	}
+
+	SetDrawBuffer(screen_buffer);
+	if (!screen_surface)
+	{
+		screen_surface = SDL_CreateRGBSurfaceFrom(screen, SCREENWIDTH, SCREENHEIGHT,
+				8, SCREENWIDTH, 0, 0, 0, 0);
+		if (screen_surface == NULL)
+		{
+			I_Error("Couldn't create the screen buffer surface: %s\n",
+				SDL_GetError());
+		}
+		if (sdl_screen->format->palette)
+			SDL_SetPalette(screen_surface, SDL_LOGPAL,
+				sdl_screen->format->palette->colors, 0, 256);
+	}
+}
 
 static void CopyRectToScreen(int x, int y, int w, int h)
 {
-	int i;
-	const byte *src;
-	byte *dst;
+	SDL_Rect *src = &rects[numrects++];
+	SDL_Rect dst;
 
-	rects[numrects].x = x;
-	rects[numrects].y = y;
-	rects[numrects].w = w;
-	rects[numrects].h = h;
-	numrects++;
-
-	if (SDL_MUSTLOCK(sdl_screen))
-		SDL_LockSurface(sdl_screen);
-
-	src = screen + y*SCREENWIDTH + x;
-	dst = sdl_screen->pixels + y*sdl_screen->pitch + x;
-
-	if (sdl_screen->pitch == SCREENWIDTH && w == SCREENWIDTH)
+	src->x = x;
+	src->y = y;
+	src->w = w;
+	src->h = h;
+	if (!direct)
 	{
-		memcpy(dst, src, w * h);
+		// SDL_BlitSurface() overwrites the destination rect
+		dst = *src;
+		SDL_BlitSurface(screen_surface, src, sdl_screen, &dst);
 	}
-	else
-	{
-		for (i = 0; i < h; i++)
-		{
-			memcpy(dst, src, w);
-			src += SCREENWIDTH;
-			dst += sdl_screen->pitch;
-		}
-	}
-
-	if (SDL_MUSTLOCK(sdl_screen))
-		SDL_UnlockSurface(sdl_screen);
 }
 
 void I_Update (void)
@@ -162,14 +208,7 @@ void I_Update (void)
 //
 	if (DisplayTicker)
 	{
-		if (screenblocks > 9 || UpdateState & (I_FULLSCRN|I_MESSAGES))
-		{
-			dest = (byte *)screen;
-		}
-		else
-		{
-			dest = (byte *)sdl_screen->pixels;
-		}
+		dest = (byte *)screen;
 		tics = ticcount - lasttic;
 		lasttic = ticcount;
 		if (tics > 20)
@@ -188,7 +227,10 @@ void I_Update (void)
 		}
 	}
 
-	prevupdatestate[frame ^ 1] |= UpdateState;
+	for (i = 1; i < numbuffers; i++)
+	{
+		prevupdatestate[(frame + i) % numbuffers] |= UpdateState;
+	}
 
 	if ((UpdateState | prevupdatestate[frame]) == I_NOUPDATE)
 	{
@@ -224,12 +266,15 @@ void I_Update (void)
 		UpdateState &= ~I_MESSAGES;
 	}
 
+	if (DisplayTicker)
+		CopyRectToScreen(0, 0, 40, 1);
+
 	if (numrects > 0)
 		SDL_UpdateRects(sdl_screen, numrects, rects);
 
 	numrects = 0;
 	prevupdatestate[frame] = 0;
-	frame ^= 1;
+	frame = (frame + 1) % numbuffers;
 }
 
 //--------------------------------------------------------------------------
@@ -266,6 +311,10 @@ void I_InitGraphics(void)
 			SCREENWIDTH, SCREENHEIGHT, SDL_GetError());
 	}
 
+	screen_buffer = screen;
+	SetupScreen();
+
+	ResetBuffers();
 	vid_initialized = true;
 
 	// Only grab if we want to
@@ -294,6 +343,11 @@ void I_ShutdownGraphics(void)
 	if (!vid_initialized)
 		return;
 	vid_initialized = false;
+	SetDrawBuffer(screen_buffer);
+	direct = false;
+	if (screen_surface)
+		SDL_FreeSurface (screen_surface);
+	screen_surface = NULL;
 	SDL_Quit ();
 }
 
@@ -460,7 +514,12 @@ void I_GetEvent(SDL_Event *Event)
 		{
 			if (Event->key.keysym.sym == SDLK_RETURN)
 			{
-				SDL_WM_ToggleFullScreen(SDL_GetVideoSurface());
+				if (SDL_WM_ToggleFullScreen(SDL_GetVideoSurface()))
+				{
+					sdl_screen = SDL_GetVideoSurface();
+					SetupScreen();
+					ResetBuffers();
+				}
 				break;
 			}
 		}
